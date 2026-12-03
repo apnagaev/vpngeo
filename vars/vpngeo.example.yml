@@ -9,6 +9,8 @@ vpngeo_traccar_token: ""                             # Traccar → Настро�
 # Внешний адрес — в атрибуте extip, адрес клиента в WireGuard — localip (ip прокси может перезаписать своим).
 vpngeo_traccar_osmand_urls:
   - https://geo.example.com
+# По умолчанию оператор определяется через ipwho.is. Пустая строка отключает поиск.
+# vpngeo_operator_url: "https://ipwho.is/{ip}?fields=success,connection.isp,connection.org"
 vpngeo_group_name: VPN
 vpngeo_interval: 60                       # с, опрос
 vpngeo_active_seconds: 300                # рукопожатие не старше — пир на связи
