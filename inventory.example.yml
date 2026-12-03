@@ -1,0 +1,6 @@
+all:
+  children:
+    wgvpn:
+      hosts:
+        wgvpn:
+          ansible_host: 10.0.0.10

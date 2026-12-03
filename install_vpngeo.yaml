@@ -1,0 +1,61 @@
+# vpngeo: пиры WireGuard → устройства Traccar (группа «VPN») с местом по GeoIP внешнего адреса.
+# ansible-playbook -i inventory.yml install_vpngeo.yaml --ask-vault-pass
+- hosts: wg_vpn
+  become: true
+  vars_files:
+    - vars/vpngeo.yml
+  tasks:
+    - name: Проверка настроек
+      ansible.builtin.assert:
+        that:
+          - vpngeo_traccar_token | length > 0
+          - vpngeo_traccar_osmand_urls | length > 0
+        fail_msg: заполните vpngeo_traccar_token и vpngeo_traccar_osmand_urls в vars/vpngeo.yml
+
+    - name: Каталоги
+      ansible.builtin.file: { path: "{{ item }}", state: directory, mode: "0755" }
+      loop: ["{{ vpngeo_dir }}", "{{ vpngeo_dir }}/data"]
+
+    - name: Код и Dockerfile
+      ansible.builtin.copy: { src: "files/vpngeo/{{ item }}", dest: "{{ vpngeo_dir }}/{{ item }}", mode: "0644" }
+      loop: [Dockerfile, vpngeo.py]
+      register: code
+
+    - name: docker-compose.yaml
+      ansible.builtin.template: { src: files/vpngeo/vpngeo.yaml.j2, dest: "{{ vpngeo_dir }}/docker-compose.yaml", mode: "0644" }
+      register: compose
+
+    - name: vpngeo.env (секреты)
+      ansible.builtin.template: { src: files/vpngeo/vpngeo.env.j2, dest: "{{ vpngeo_dir }}/vpngeo.env", mode: "0600" }
+      register: envfile
+
+    - name: Сборка образа
+      ansible.builtin.command: docker compose build --pull
+      args: { chdir: "{{ vpngeo_dir }}" }
+      when: code.changed
+      changed_when: true
+
+    - name: Запуск
+      ansible.builtin.command: docker compose up -d --remove-orphans {{ '--force-recreate' if (envfile.changed or compose.changed or code.changed) else '' }}
+      args: { chdir: "{{ vpngeo_dir }}" }
+      register: up
+      changed_when: "'Started' in up.stderr or 'Recreated' in up.stderr or 'Created' in up.stderr"
+
+    - name: Ждём первого цикла (файл-пульс)
+      ansible.builtin.command: docker exec vpngeo test -f /data/heartbeat
+      register: hb
+      until: hb.rc == 0
+      retries: 30
+      delay: 10
+      changed_when: false
+
+    - name: Журнал
+      ansible.builtin.command: docker logs --tail 20 vpngeo
+      register: logs
+      changed_when: false
+
+    - ansible.builtin.debug: { var: logs.stdout_lines }
+
+    - name: Удалить старые образы
+      ansible.builtin.command: docker image prune -f
+      changed_when: false

@@ -1,0 +1,17 @@
+# {{ ansible_managed }}
+services:
+  vpngeo:
+    build: .
+    image: vpngeo:local
+    container_name: vpngeo
+    restart: unless-stopped
+    network_mode: {{ vpngeo_network_mode }}       # интерфейс WireGuard должен быть виден контейнеру
+    cap_add: [NET_ADMIN]                            # wg show читает пиры через netlink
+    env_file: vpngeo.env
+    environment:
+      TZ: {{ vpngeo_timezone }}
+    volumes:
+      - ./data:/data
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "3" }

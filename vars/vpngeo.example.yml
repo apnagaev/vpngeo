@@ -1,0 +1,24 @@
+# Скопируйте в vars/vpngeo.yml, заполните и зашифруйте: ansible-vault encrypt vars/vpngeo.yml
+vpngeo_dir: /docker-compose/vpngeo
+vpngeo_network_mode: host                 # wg0 в сети хоста; если WireGuard в контейнере — "container:<имя>"
+vpngeo_wg_interface: wg0
+vpngeo_metrics_url: http://127.0.0.1:8787/metrics   # метрики wg-portal: имена и пользователи пиров (необязательно)
+vpngeo_traccar_api_url: https://track.example.com   # API Traccar (через прокси можно)
+vpngeo_traccar_token: ""                             # Traccar → Настройки → пользователь → токен (администратор)
+# приём точек OsmAnd: сайт приёма или порты узлов Traccar; по очереди при ошибке.
+# Внешний адрес — в атрибуте extip, адрес клиента в WireGuard — localip (ip прокси может перезаписать своим).
+vpngeo_traccar_osmand_urls:
+  - https://geo.example.com
+vpngeo_group_name: VPN
+vpngeo_interval: 60                       # с, опрос
+vpngeo_active_seconds: 300                # рукопожатие не старше — пир на связи
+vpngeo_heartbeat_seconds: 900             # повтор точки при том же внешнем адресе
+vpngeo_accuracy_city_m: 10000             # точность точки, если GeoIP знает город
+vpngeo_accuracy_country_m: 300000         # только страна
+# известные сети: «сеть широта долгота точность_м описание»; описание → атрибут place.
+# Самая узкая подходящая сеть важнее; внутренний адрес вне таблицы пропускается, публичный — по GeoIP.
+vpngeo_known_nets:
+  - 192.168.10.0/24 55.75 37.61 5 Дом
+  - 203.0.113.10/32 55.75 37.61 5 Дом снаружи
+vpngeo_timezone: Europe/Moscow
+vpngeo_log_level: INFO

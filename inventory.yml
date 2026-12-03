@@ -1,0 +1,6 @@
+all:
+  children:
+    wgvpn:
+      hosts:
+        wgvpn:
+          ansible_host: wg_vpn.nagaev.biz
