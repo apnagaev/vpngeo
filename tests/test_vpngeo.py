@@ -22,9 +22,12 @@ def dump(now):
 
 class FakeTraccar(http.server.BaseHTTPRequestHandler):
     groups, devices, points = [], [], []
+    operator_requests = []
     def log_message(self, *a): pass
-    def _json(self, code, obj):
+    def _json(self, code, obj, headers=()):
         b = json.dumps(obj).encode(); self.send_response(code); self.send_header("Content-Type", "application/json")
+        for key, value in headers:
+            self.send_header(key, value)
         self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
     def _body(self):
         return json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
@@ -34,6 +37,13 @@ class FakeTraccar(http.server.BaseHTTPRequestHandler):
         if u.path == "/api/devices":
             if q.get("all") == "true": return self._json(200, self.devices)
             return self._json(200, [])                       # как у служебной учётной записи: по uniqueId не видно
+        if u.path.startswith("/operator/"):
+            self.operator_requests.append((u.path, self.headers.get("Authorization")))
+            if u.path == "/operator/8.8.8.8":
+                return self._json(200, {"success": True, "connection": {"isp": "Связь & Дом", "org": "Google"}})
+            if u.path == "/operator/2606:4700::1111":
+                return self._json(200, {"status": "success", "org": "Cloudflare"})
+            return self._json(429, {}, [("Retry-After", "300")])
         if u.path == "/": self.points.append(q); return self._json(200, {})
         self._json(404, {})
     def do_POST(self):
@@ -54,8 +64,10 @@ def env(monkeypatch, tmp_path):
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     base = f"http://127.0.0.1:{srv.server_port}"
     FakeTraccar.groups, FakeTraccar.devices, FakeTraccar.points = [], [], []
+    FakeTraccar.operator_requests = []
     monkeypatch.setenv("TRACCAR_API_URL", base); monkeypatch.setenv("TRACCAR_TOKEN", "t")
     monkeypatch.setenv("TRACCAR_OSMAND_URLS", "http://127.0.0.1:1," + base)   # первый узел недоступен
+    monkeypatch.setenv("OPERATOR_URL", "")
     monkeypatch.setenv("DATA_DIR", str(tmp_path))
     monkeypatch.setenv("KNOWN_NETS", "10.255.10.64/26 55.890059 37.415386 5 lav24int; 192.168.0.0/16 1 2 50 Дом широко;192.168.1.0/24 3 4 7 Дом узко")
     import importlib, vpngeo
@@ -118,6 +130,35 @@ def test_cycle(env, monkeypatch):
     assert env.cycle(geo, tc, st, now=now + 60 + env.HEARTBEAT + 1,
                      dump=dump(now + 60 + env.HEARTBEAT + 1).replace("203.0.113.7", "198.51.100.9", 1),
                      names=env.parse_metrics(METRICS)) == 2     # повтор по HEARTBEAT у обоих
+
+
+def test_operator_enriches_points_by_external_ip(env, monkeypatch):
+    monkeypatch.setattr(env, "OPERATOR_URL", env.TRACCAR_API + "/operator/{ip}")
+    env.KNOWN.extend(env.parse_known("8.8.8.8/32 3 4 7 Дом снаружи"))
+    geo, tc, state = FakeGeo(), env.Traccar(), {}
+    names = env.parse_metrics(METRICS)
+    now = 1_800_000_000
+    for ts in (now, now + env.HEARTBEAT):
+        peers = dump(ts).replace("203.0.113.7", "8.8.8.8").replace("2001:db8::1", "2606:4700::1111")
+        assert env.cycle(geo, tc, state, now=ts, dump=peers, names=names) == 3
+
+    for ipv4, private, ipv6 in (FakeTraccar.points[:3], FakeTraccar.points[3:]):
+        assert (ipv4["extip"], ipv4["operator"], ipv4["source"]) == ("8.8.8.8", "Связь & Дом", "known-net")
+        assert private["extip"] == "192.168.1.5" and "operator" not in private
+        assert (ipv6["extip"], ipv6["operator"]) == ("2606:4700::1111", "Cloudflare")
+    assert FakeTraccar.operator_requests == [("/operator/8.8.8.8", None), ("/operator/2606:4700::1111", None)]
+
+
+def test_operator_rate_limit_does_not_stop_points(env, monkeypatch):
+    monkeypatch.setattr(env, "OPERATOR_URL", env.TRACCAR_API + "/operator/{ip}")
+    tc = env.Traccar()
+    now = 1_800_000_000
+    started = env.time.monotonic()
+    peers = dump(now).replace("203.0.113.7", "1.1.1.1").replace("2001:db8::1", "2606:4700::1111")
+    assert env.cycle(FakeGeo(), tc, {}, now=now, dump=peers, names=env.parse_metrics(METRICS)) == 3
+    assert all("operator" not in p for p in FakeTraccar.points)
+    assert FakeTraccar.operator_requests == [("/operator/1.1.1.1", None)]
+    assert tc.operators.retry_at >= started + 300
 
 
 def test_ids(env):

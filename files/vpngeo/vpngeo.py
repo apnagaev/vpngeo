@@ -7,7 +7,8 @@
   3. место: сначала таблица известных сетей KNOWN_NETS (самая узкая подходящая сеть, описание → place),
      иначе DB-IP Lite City для публичных адресов; внутренний адрес вне таблицы — пропускается;
   4. устройство в Traccar (создаётся при первом подключении, группа GROUP_NAME) и точка по протоколу OsmAnd
-     (extip — внешний адрес, localip — адрес клиента внутри WireGuard, place — описание сети или город);
+     (extip — внешний адрес, operator — провайдер по extip, localip — адрес клиента внутри WireGuard,
+     place — описание сети или город);
   5. пир отключился — точки перестают уходить, статус устройства Traccar меняет сам через status.timeout.
 Пир «на связи», пока рукопожатие не старше ACTIVE_SECONDS. Точка — при смене адреса и раз в HEARTBEAT секунд.
 Точки разносятся по кругу: GeoIP — JITTER_GEOIP_M (500 м), известная сеть — не дальше её точности.
@@ -33,6 +34,7 @@ ACC_COUNTRY = int(E("ACCURACY_COUNTRY_M", "300000"))
 JITTER_GEOIP = float(E("JITTER_GEOIP_M", "500"))   # разброс точек по GeoIP, м (0 — без разброса)
 DATA = E("DATA_DIR", "/data")
 DBIP_URL = E("DBIP_URL", "https://download.db-ip.com/free/dbip-city-lite-{ym}.mmdb.gz")
+OPERATOR_URL = E("OPERATOR_URL", "https://ipwho.is/{ip}?fields=success,connection.isp,connection.org")
 KNOWN_NETS_RAW = E("KNOWN_NETS", "")       # «сеть широта долгота точность описание», записи через «;»
 VERIFY = E("TRACCAR_VERIFY_TLS", "true").lower() != "false"
 
@@ -197,6 +199,60 @@ class Geo:
         return res
 
 
+class OperatorLookup:
+    """Провайдер по публичному IP. Кеш живёт между циклами отправки точек."""
+
+    def __init__(self, url):
+        self.url = url.strip()
+        if self.url and "{ip}" not in self.url:
+            log.warning("OPERATOR_URL должен содержать {ip}; поиск провайдера отключён")
+            self.url = ""
+        self.cache = {}
+        self.retry_at = 0
+
+    def lookup(self, ip):
+        if not self.url or not is_public(ip):
+            return ""
+        address = ipaddress.ip_address(ip)
+        if address.version == 6 and address.ipv4_mapped:
+            address = address.ipv4_mapped
+        if address.is_multicast or address.is_reserved:
+            return ""
+        ip = str(address).partition("%")[0]
+        now = time.monotonic()
+        cached, expires = self.cache.get(ip, ("", 0))
+        if now < expires or now < self.retry_at:
+            return cached
+
+        try:
+            # Запрос провайдера идёт отдельно от HTTP-сессии Traccar с токеном.
+            response = requests.get(self.url.replace("{ip}", ip), timeout=5, allow_redirects=False)
+            if response.status_code == 429 or response.headers.get("X-Rl") == "0":
+                delay = response.headers.get("Retry-After") or response.headers.get("X-Ttl", "")
+                self.retry_at = time.monotonic() + (max(1, int(delay)) if delay.isdecimal() else 60)
+            response.raise_for_status()
+            data = response.json()
+        except requests.RequestException as e:
+            self.retry_at = max(self.retry_at, time.monotonic() + 60)
+            log.warning("поиск провайдера недоступен (%s)", type(e).__name__)
+            return cached
+
+        name = ""
+        if isinstance(data, dict) and data.get("success") is not False and data.get("status") != "fail":
+            connection = data.get("connection", data)  # ipwho.is или поля верхнего уровня ip-api.com
+            if isinstance(connection, dict):
+                for field in ("isp", "org"):
+                    value = connection.get(field)
+                    if isinstance(value, str) and value.strip():
+                        name = value.strip()[:80]
+                        break
+        ttl = 7 * 86400 if name else 6 * 3600
+        self.cache[ip] = (name, time.monotonic() + ttl)
+        if len(self.cache) > 4096:
+            self.cache.pop(next(iter(self.cache)))
+        return name
+
+
 # ---------------------------------------------------------------- Traccar
 class AuthError(RuntimeError):
     """Токен Traccar не подходит — дальше в этом цикле пробовать бессмысленно."""
@@ -205,6 +261,7 @@ class AuthError(RuntimeError):
 class Traccar:
     def __init__(self):
         self.group_id, self.devices = None, {}
+        self.operators = OperatorLookup(OPERATOR_URL)
 
     def _req(self, method, path, **kw):
         r = HTTP.request(method, TRACCAR_API + path, timeout=20, verify=VERIFY, **kw)
@@ -268,6 +325,9 @@ class Traccar:
     def point(self, unique_id, ts, geo, extra):
         q = {"id": unique_id, "lat": geo["lat"], "lon": geo["lon"], "timestamp": int(ts),  # noqa
              "accuracy": geo["accuracy"], "valid": "true", **extra}
+        operator = self.operators.lookup(q.get("extip"))
+        if operator:
+            q["operator"] = operator
         err = None
         for base in OSMAND_URLS:                    # https://geo.nagaev.biz или узлы Traccar; по очереди при ошибке
             try:
